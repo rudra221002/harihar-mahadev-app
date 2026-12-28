@@ -1,6 +1,8 @@
 package com.example.ui.viewmodel
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -22,6 +24,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
@@ -60,13 +63,26 @@ class TempleViewModel(application: Application) : AndroidViewModel(application) 
         "https://script.google.com/macros/s/AKfycbyqtiIvv0fYuOf5KYmXMrT7OVkQ2XdNiGmaq693NBp4tkk9KXG6AK_ef1m9TKSuTorw/exec"
 
     private fun sendToGoogleSheet(
-        type: String,
+        event: String,
         name: String,
         mobile: String,
-        details: String
+        bookingItem: String = "",
+        bookingDate: String = "",
+        bookingTime: String = "",
+        details: String = ""
     ) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                val payload = JSONObject().apply {
+                    put("event", event)
+                    put("name", name.ifBlank { "Devotee" })
+                    put("phone", mobile)
+                    put("booking_item", bookingItem)
+                    put("booking_date", bookingDate)
+                    put("booking_time", bookingTime)
+                    put("message", details)
+                }
+
                 val url = URL(googleSheetScriptUrl)
                 val conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
@@ -74,29 +90,72 @@ class TempleViewModel(application: Application) : AndroidViewModel(application) 
                     connectTimeout = 10000
                     readTimeout = 10000
                     instanceFollowRedirects = true
-                    setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-                }
-
-                val postData = listOf(
-                    "type" to type,
-                    "name" to name.ifBlank { "Devotee" },
-                    "mobile" to mobile,
-                    "message" to details
-                ).joinToString("&") { (k, v) ->
-                    "$k=" + URLEncoder.encode(v, "UTF-8")
+                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                 }
 
                 OutputStreamWriter(conn.outputStream, StandardCharsets.UTF_8).use { writer ->
-                    writer.write(postData)
+                    writer.write(payload.toString())
                     writer.flush()
                 }
 
                 val code = conn.responseCode
-                Log.d("SheetLogger", "Google Sheet response code: $code")
+                val responseBody = try {
+                    conn.inputStream.bufferedReader().use { it.readText() }
+                } catch (_: Exception) {
+                    conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+                }
+                Log.d("SheetLogger", "Google Sheet response code: $code | body: $responseBody")
                 conn.disconnect()
             } catch (e: Exception) {
                 Log.e("SheetLogger", "Error sending to Google Sheet", e)
             }
+        }
+    }
+
+    // One-Tap UPI Donation Launcher (Zero-form)
+    fun openDirectDonationUpi(
+        context: Context,
+        upiId: String,
+        payeeName: String = "Hari Har Mahadev Temple Trust",
+        presetAmount: String? = null,
+        onFallbackShowQr: (() -> Unit)? = null
+    ) {
+        val cleanUpiId = upiId.trim()
+        sendToGoogleSheet(
+            event = "donation_tap",
+            name = _currentDevoteeName.value.ifBlank { "Devotee" },
+            mobile = _currentDevoteeMobile.value,
+            bookingItem = "One-Tap UPI QR",
+            details = "UPI ID: $cleanUpiId"
+        )
+
+        val uriBuilder = Uri.parse("upi://pay").buildUpon()
+            .appendQueryParameter("pa", cleanUpiId)
+            .appendQueryParameter("pn", payeeName)
+            .appendQueryParameter("tn", "Temple Seva / Donation")
+            .appendQueryParameter("cu", "INR")
+
+        if (!presetAmount.isNullOrBlank()) {
+            uriBuilder.appendQueryParameter("am", presetAmount.trim())
+        }
+
+        val intent = Intent(Intent.ACTION_VIEW, uriBuilder.build()).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+
+        try {
+            context.startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("UPI ID", cleanUpiId))
+            } catch (_: Exception) {}
+            Toast.makeText(
+                context,
+                "UPI ऐप नहीं खुला। UPI ID कॉपी हो गई है, QR स्कैन करें।",
+                Toast.LENGTH_LONG
+            ).show()
+            onFallbackShowQr?.invoke()
         }
     }
 
@@ -196,11 +255,11 @@ class TempleViewModel(application: Application) : AndroidViewModel(application) 
                     whatsappClicked = true
                 )
             )
-            // Send directly to Google Sheet
             sendToGoogleSheet(
-                type = "WhatsApp Enquiry",
+                event = "whatsapp_enquiry",
                 name = devoteeName,
                 mobile = mobileNumber,
+                bookingItem = "WhatsApp Enquiry",
                 details = messageText
             )
             _isWhatsAppDialogOpen.value = false
@@ -329,12 +388,13 @@ class TempleViewModel(application: Application) : AndroidViewModel(application) 
             )
             templeRepository.saveEnquiry(entity)
 
-            // Send directly to Google Sheet
-            val sheetDetails = "Seva: ${entity.sevaType} | Date: ${entity.preferredDate} | Gotra: ${entity.gotra} | Devotees: ${entity.numberOfDevotees} | Request: ${entity.specialRequest}"
+            val sheetDetails = "Gotra: ${entity.gotra} | Devotees: ${entity.numberOfDevotees} | Request: ${entity.specialRequest}"
             sendToGoogleSheet(
-                type = "Rudrabhishek Booking",
+                event = "booking",
                 name = entity.devoteeName,
                 mobile = entity.phoneNumber,
+                bookingItem = entity.sevaType,
+                bookingDate = entity.preferredDate,
                 details = sheetDetails
             )
 
@@ -587,12 +647,12 @@ class TempleViewModel(application: Application) : AndroidViewModel(application) 
                     status = "Pending"
                 )
             )
-            // Send directly to Google Sheet
             sendToGoogleSheet(
-                type = "Donation Enquiry",
+                event = "donation_enquiry",
                 name = devoteeName,
                 mobile = mobile,
-                details = "Cause: $causeName | Amount: $amount"
+                bookingItem = causeName,
+                details = "Amount: $amount"
             )
         }
     }
