@@ -1,0 +1,6 @@
+{
+  "name": "Hari Har Mahadev Temple Trust",
+  "description": "Official mobile app of Hari Har Mahadev Temple Trust, Nadesar, Varanasi. Vedic Seva & Rudrabhishek booking enquiries, Aarti timings, Nandi AI spiritual assistant, donations, and sacred media.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
