@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
@@ -62,7 +63,7 @@ class TempleViewModel(application: Application) : AndroidViewModel(application) 
     private val googleSheetScriptUrl =
         "https://script.google.com/macros/s/AKfycbyqtiIvv0fYuOf5KYmXMrT7OVkQ2XdNiGmaq693NBp4tkk9KXG6AK_ef1m9TKSuTorw/exec"
 
-    private fun sendToGoogleSheet(
+    private suspend fun postToGoogleSheetNow(
         event: String,
         name: String,
         mobile: String,
@@ -71,7 +72,7 @@ class TempleViewModel(application: Application) : AndroidViewModel(application) 
         bookingTime: String = "",
         details: String = ""
     ) {
-        viewModelScope.launch(Dispatchers.IO) {
+        withContext(Dispatchers.IO) {
             try {
                 val payload = JSONObject().apply {
                     put("event", event)
@@ -87,8 +88,8 @@ class TempleViewModel(application: Application) : AndroidViewModel(application) 
                 val conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     doOutput = true
-                    connectTimeout = 10000
-                    readTimeout = 10000
+                    connectTimeout = 12000
+                    readTimeout = 12000
                     instanceFollowRedirects = true
                     setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                 }
@@ -104,11 +105,25 @@ class TempleViewModel(application: Application) : AndroidViewModel(application) 
                 } catch (_: Exception) {
                     conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
                 }
-                Log.d("SheetLogger", "Google Sheet response code: $code | body: $responseBody")
+                Log.d("SheetLogger", "[$event] code=$code | body=$responseBody")
                 conn.disconnect()
             } catch (e: Exception) {
-                Log.e("SheetLogger", "Error sending to Google Sheet", e)
+                Log.e("SheetLogger", "Error sending [$event] to Google Sheet", e)
             }
+        }
+    }
+
+    private fun sendToGoogleSheet(
+        event: String,
+        name: String,
+        mobile: String,
+        bookingItem: String = "",
+        bookingDate: String = "",
+        bookingTime: String = "",
+        details: String = ""
+    ) {
+        viewModelScope.launch {
+            postToGoogleSheetNow(event, name, mobile, bookingItem, bookingDate, bookingTime, details)
         }
     }
 
@@ -146,10 +161,7 @@ class TempleViewModel(application: Application) : AndroidViewModel(application) 
         try {
             context.startActivity(intent)
         } catch (_: Exception) {
-            try {
-                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(ClipData.newPlainText("UPI ID", cleanUpiId))
-            } catch (_: Exception) {}
+            copyUpiToClipboard(context, cleanUpiId)
             Toast.makeText(
                 context,
                 "UPI ऐप नहीं खुला। UPI ID कॉपी हो गई है, QR स्कैन करें।",
@@ -157,6 +169,51 @@ class TempleViewModel(application: Application) : AndroidViewModel(application) 
             ).show()
             onFallbackShowQr?.invoke()
         }
+    }
+
+    fun handleScannedQrValue(
+        context: Context,
+        rawValue: String,
+        fallbackUpiId: String,
+        onFallbackShowQr: (() -> Unit)? = null
+    ) {
+        val value = rawValue.trim()
+        sendToGoogleSheet(
+            event = "qr_scan",
+            name = _currentDevoteeName.value.ifBlank { "Devotee" },
+            mobile = _currentDevoteeMobile.value,
+            bookingItem = "QR Scanner",
+            details = value
+        )
+
+        if (value.startsWith("upi://", ignoreCase = true)) {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(value)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            try {
+                context.startActivity(intent)
+                return
+            } catch (_: Exception) {
+                copyUpiToClipboard(context, fallbackUpiId)
+                onFallbackShowQr?.invoke()
+                return
+            }
+        }
+
+        val extractedUpi = if (value.contains("@")) value else fallbackUpiId
+        openDirectDonationUpi(
+            context = context,
+            upiId = extractedUpi,
+            onFallbackShowQr = onFallbackShowQr
+        )
+    }
+
+    fun copyUpiToClipboard(context: Context, upiId: String) {
+        try {
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("UPI ID", upiId.trim()))
+            Toast.makeText(context, "UPI ID कॉपी हो गई: ${upiId.trim()}", Toast.LENGTH_SHORT).show()
+        } catch (_: Exception) {}
     }
 
     // Language State
@@ -255,7 +312,7 @@ class TempleViewModel(application: Application) : AndroidViewModel(application) 
                     whatsappClicked = true
                 )
             )
-            sendToGoogleSheet(
+            postToGoogleSheetNow(
                 event = "whatsapp_enquiry",
                 name = devoteeName,
                 mobile = mobileNumber,
@@ -389,7 +446,7 @@ class TempleViewModel(application: Application) : AndroidViewModel(application) 
             templeRepository.saveEnquiry(entity)
 
             val sheetDetails = "Gotra: ${entity.gotra} | Devotees: ${entity.numberOfDevotees} | Request: ${entity.specialRequest}"
-            sendToGoogleSheet(
+            postToGoogleSheetNow(
                 event = "booking",
                 name = entity.devoteeName,
                 mobile = entity.phoneNumber,
@@ -647,7 +704,7 @@ class TempleViewModel(application: Application) : AndroidViewModel(application) 
                     status = "Pending"
                 )
             )
-            sendToGoogleSheet(
+            postToGoogleSheetNow(
                 event = "donation_enquiry",
                 name = devoteeName,
                 mobile = mobile,
@@ -691,11 +748,23 @@ class TempleViewModel(application: Application) : AndroidViewModel(application) 
     ) {
         viewModelScope.launch {
             val result = templeRepository.registerDevotee(name, mobile, email, password, gotra)
+            val resolvedName = name.trim().ifBlank { email.substringBefore("@") }
+            val resolvedMobile = mobile.trim()
+            val resolvedGotra = gotra.trim()
+
             _isDevoteeLoggedIn.value = true
-            _currentDevoteeName.value = name.trim().ifBlank { email.substringBefore("@") }
-            _currentDevoteeMobile.value = mobile.trim()
-            _currentDevoteeGotra.value = gotra.trim()
+            _currentDevoteeName.value = resolvedName
+            _currentDevoteeMobile.value = resolvedMobile
+            _currentDevoteeGotra.value = resolvedGotra
             _isDevoteeAuthModalOpen.value = false
+
+            postToGoogleSheetNow(
+                event = "register",
+                name = resolvedName,
+                mobile = resolvedMobile,
+                bookingItem = "Devotee Sign Up",
+                details = "Email: ${email.trim()} | Gotra: $resolvedGotra"
+            )
             Toast.makeText(context, result.getOrDefault("हर हर महादेव! आपका पंजीकरण सफल हुआ।"), Toast.LENGTH_SHORT).show()
         }
     }
@@ -707,11 +776,23 @@ class TempleViewModel(application: Application) : AndroidViewModel(application) 
     ) {
         viewModelScope.launch {
             val result = templeRepository.loginDevotee(identifier, nameIfNew)
+            val resolvedName = templeRepository.getDevoteeName()
+            val resolvedMobile = templeRepository.getDevoteeMobile()
+            val resolvedGotra = templeRepository.getDevoteeGotra()
+
             _isDevoteeLoggedIn.value = true
-            _currentDevoteeName.value = templeRepository.getDevoteeName()
-            _currentDevoteeMobile.value = templeRepository.getDevoteeMobile()
-            _currentDevoteeGotra.value = templeRepository.getDevoteeGotra()
+            _currentDevoteeName.value = resolvedName
+            _currentDevoteeMobile.value = resolvedMobile
+            _currentDevoteeGotra.value = resolvedGotra
             _isDevoteeAuthModalOpen.value = false
+
+            postToGoogleSheetNow(
+                event = "login",
+                name = resolvedName.ifBlank { nameIfNew.ifBlank { "Devotee" } },
+                mobile = resolvedMobile.ifBlank { identifier.trim() },
+                bookingItem = "Devotee Login",
+                details = "Identifier: ${identifier.trim()} | Gotra: $resolvedGotra"
+            )
             Toast.makeText(context, result.getOrDefault("लॉगिन सफल! हर हर महादेव!"), Toast.LENGTH_SHORT).show()
         }
     }
