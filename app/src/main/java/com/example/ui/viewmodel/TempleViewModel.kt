@@ -15,12 +15,16 @@ import com.example.data.model.DevoteeEnquiryEntity
 import com.example.data.model.SevaItem
 import com.example.data.repository.NandiAiRepository
 import com.example.data.repository.TempleRepository
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 
@@ -50,6 +54,51 @@ data class RudrabhishekFormState(
 class TempleViewModel(application: Application) : AndroidViewModel(application) {
     private val templeRepository = TempleRepository(application)
     private val nandiAiRepository = NandiAiRepository()
+
+    // Google Apps Script Web App URL (Direct to Google Sheets Logs)
+    private val googleSheetScriptUrl =
+        "https://script.google.com/macros/s/AKfycbyqtiIvv0fYuOf5KYmXMrT7OVkQ2XdNiGmaq693NBp4tkk9KXG6AK_ef1m9TKSuTorw/exec"
+
+    private fun sendToGoogleSheet(
+        type: String,
+        name: String,
+        mobile: String,
+        details: String
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val url = URL(googleSheetScriptUrl)
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 10000
+                    readTimeout = 10000
+                    instanceFollowRedirects = true
+                    setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                }
+
+                val postData = listOf(
+                    "type" to type,
+                    "name" to name.ifBlank { "Devotee" },
+                    "mobile" to mobile,
+                    "message" to details
+                ).joinToString("&") { (k, v) ->
+                    "$k=" + URLEncoder.encode(v, "UTF-8")
+                }
+
+                OutputStreamWriter(conn.outputStream, StandardCharsets.UTF_8).use { writer ->
+                    writer.write(postData)
+                    writer.flush()
+                }
+
+                val code = conn.responseCode
+                Log.d("SheetLogger", "Google Sheet response code: $code")
+                conn.disconnect()
+            } catch (e: Exception) {
+                Log.e("SheetLogger", "Error sending to Google Sheet", e)
+            }
+        }
+    }
 
     // Language State
     private val _currentLanguage = MutableStateFlow(AppLanguage.HINDI)
@@ -146,6 +195,13 @@ class TempleViewModel(application: Application) : AndroidViewModel(application) 
                     status = "Pending WhatsApp",
                     whatsappClicked = true
                 )
+            )
+            // Send directly to Google Sheet
+            sendToGoogleSheet(
+                type = "WhatsApp Enquiry",
+                name = devoteeName,
+                mobile = mobileNumber,
+                details = messageText
             )
             _isWhatsAppDialogOpen.value = false
             launchWhatsApp(context, messageText)
@@ -272,6 +328,15 @@ class TempleViewModel(application: Application) : AndroidViewModel(application) 
                 specialRequest = state.specialRequest.trim()
             )
             templeRepository.saveEnquiry(entity)
+
+            // Send directly to Google Sheet
+            val sheetDetails = "Seva: ${entity.sevaType} | Date: ${entity.preferredDate} | Gotra: ${entity.gotra} | Devotees: ${entity.numberOfDevotees} | Request: ${entity.specialRequest}"
+            sendToGoogleSheet(
+                type = "Rudrabhishek Booking",
+                name = entity.devoteeName,
+                mobile = entity.phoneNumber,
+                details = sheetDetails
+            )
 
             _formState.value = state.copy(
                 isSubmitting = false,
@@ -404,7 +469,6 @@ class TempleViewModel(application: Application) : AndroidViewModel(application) 
             _isAiTyping.value = true
             try {
                 nandiAiRepository.askNandiStream(trimmed).collect { partialResponse ->
-                    // Replace last message with streamed text
                     val list = _chatMessages.value.toMutableList()
                     if (list.isNotEmpty() && list.last().sender == "nandi") {
                         list[list.lastIndex] = list.last().copy(text = partialResponse)
@@ -443,7 +507,6 @@ class TempleViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun verifyAdminPin(): Boolean {
-        // Official Temple Trust Admin Passcode (Default: 1008 or 8423)
         if (_adminPinInput.value == "1008" || _adminPinInput.value == "8423") {
             _isAdminAuthenticated.value = true
             _adminPinError.value = false
@@ -524,6 +587,13 @@ class TempleViewModel(application: Application) : AndroidViewModel(application) 
                     status = "Pending"
                 )
             )
+            // Send directly to Google Sheet
+            sendToGoogleSheet(
+                type = "Donation Enquiry",
+                name = devoteeName,
+                mobile = mobile,
+                details = "Cause: $causeName | Amount: $amount"
+            )
         }
     }
 
@@ -569,7 +639,6 @@ class TempleViewModel(application: Application) : AndroidViewModel(application) 
             Toast.makeText(context, result.getOrDefault("हर हर महादेव! आपका पंजीकरण सफल हुआ।"), Toast.LENGTH_SHORT).show()
         }
     }
-
 
     fun loginDevotee(
         identifier: String,
